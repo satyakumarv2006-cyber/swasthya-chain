@@ -4,7 +4,12 @@ const signatureAlgorithm = { name: 'ECDSA', hash: 'SHA-256' }
 const keyAlgorithm = { name: 'ECDSA', namedCurve: 'P-256' }
 
 export function encode(bytes) {
-  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  const view = new Uint8Array(bytes)
+  let binary = ''
+  for (let offset = 0; offset < view.length; offset += 8192) {
+    binary += String.fromCharCode(...view.subarray(offset, offset + 8192))
+  }
+  return btoa(binary)
     .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 }
 
@@ -17,7 +22,9 @@ export const exportIssuer = async key => encode(await crypto.subtle.exportKey('s
 export const importIssuer = value => crypto.subtle.importKey('spki', decode(value), keyAlgorithm, true, ['verify'])
 
 function visitBytes(visit) {
-  return encoder.encode(JSON.stringify([1, visit.id, visit.createdAt, visit.patient, visit.summary, visit.issuer]))
+  const fields = [visit.id, visit.createdAt, visit.patient, visit.summary, visit.issuer]
+  if (visit.details === undefined) return encoder.encode(JSON.stringify([1, ...fields]))
+  return encoder.encode(JSON.stringify([2, ...fields, visit.details, visit.reports]))
 }
 
 export async function signVisit(visit, key) {
@@ -34,32 +41,87 @@ async function transferKey(code, usages) {
   return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, usages)
 }
 
-export async function createReferral(record) {
-  const code = encode(crypto.getRandomValues(new Uint8Array(16)))
+
+export const detailLabels = ['Prescription', 'Tablets and dosage', 'X-ray details', 'Blood test results', 'Blood pressure', 'Blood sugar', 'Other reports']
+export const maxReportBytes = 2 * 1024 * 1024
+export const maxReports = 4
+const maxBundleLength = 16 * 1024 * 1024
+
+function checkPdf(bytes) {
+  if (bytes.length > maxReportBytes || decoder.decode(bytes.subarray(0, 5)) !== '%PDF-') {
+    throw Error('Choose a PDF file of 2 MB or less.')
+  }
+}
+
+export async function prepareReport(file, category) {
+  if (file.size > maxReportBytes) throw Error('Each PDF must be 2 MB or less.')
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  checkPdf(bytes)
+  const descriptor = [category, file.name.slice(0, 60), encode(await crypto.subtle.digest('SHA-256', bytes))]
+  return { descriptor, data: encode(bytes) }
+}
+
+async function seal(value, code, prefix) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const key = await transferKey(code, ['encrypt'])
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoder.encode(JSON.stringify(record)))
-  return { code, payload: ['swc1', encode(iv), encode(ciphertext)].join('.') }
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoder.encode(JSON.stringify(value)))
+  return [prefix, encode(iv), encode(ciphertext)].join('.')
+}
+
+export async function createReferral(record, reports = []) {
+  const code = encode(crypto.getRandomValues(new Uint8Array(16)))
+  const payload = await seal(record, code, 'swc1')
+  if (payload.length > 2200) throw Error('The visit is too long for a QR. Shorten the text and attach detailed reports as PDFs.')
+  const bundle = reports.length ? await seal({ record, reports }, code, 'swc-files1') : undefined
+  return { code, payload, bundle }
 }
 
 export async function openReferral(payload, code) {
+  const bundle = payload.startsWith('swc-files1.')
+  if (payload.length > (bundle ? maxBundleLength : 2200)) throw Error('The referral is too large.')
   const parts = payload.split('.')
-  if (payload.length > 2200 || parts.length !== 3 || parts[0] !== 'swc1') {
-    throw Error('Scan a SwasthyaChain visit QR.')
+  if (parts.length !== 3 || !['swc1', 'swc-files1'].includes(parts[0])) {
+    throw Error('Scan a SwasthyaChain visit QR or select an encrypted report file.')
   }
   let plaintext
   try {
     const key = await transferKey(code, ['decrypt'])
     plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(parts[1]) }, key, decode(parts[2]))
   } catch {
-    throw Error('Could not unlock this referral. Check the transfer code and scan again.')
+    throw Error('Could not unlock this referral. Check the transfer code.')
   }
-  const { visit, signature } = JSON.parse(decoder.decode(plaintext))
+  const value = JSON.parse(decoder.decode(plaintext))
+  const { visit, signature } = bundle ? value.record : value
   if (!visit || typeof signature !== 'string' ||
       !['id', 'createdAt', 'patient', 'summary', 'issuer'].every(field => typeof visit[field] === 'string') ||
       !/^[0-9a-f-]{36}$/i.test(visit.id) || !Number.isFinite(Date.parse(visit.createdAt)) ||
       !visit.patient.trim() || visit.patient.length > 40 || !visit.summary.trim() || visit.summary.length > 120) {
     throw Error('The referral contains an invalid visit.')
   }
-  return { visit, signature }
+  if (visit.details === undefined && visit.reports !== undefined) {
+    throw Error('The referral contains unsigned report details.')
+  }
+  if (visit.details !== undefined &&
+      (!Array.isArray(visit.details) || visit.details.length !== detailLabels.length ||
+       !visit.details.every(item => typeof item === 'string' && item.length <= 80) ||
+       !Array.isArray(visit.reports) || visit.reports.length > maxReports ||
+       !visit.reports.every(item => Array.isArray(item) && item.length === 3 && detailLabels.includes(item[0]) &&
+         typeof item[1] === 'string' && item[1].length <= 60 && /^[\w-]{43}$/.test(item[2])))) {
+    throw Error('The referral contains invalid report details.')
+  }
+  let reportData
+  if (bundle) {
+    if (!visit.reports?.length || !Array.isArray(value.reports) || value.reports.length !== visit.reports.length) {
+      throw Error('The report file does not match the signed visit.')
+    }
+    reportData = await Promise.all(value.reports.map(async (data, index) => {
+      const bytes = decode(data)
+      checkPdf(bytes)
+      if (encode(await crypto.subtle.digest('SHA-256', bytes)) !== visit.reports[index][2]) {
+        throw Error('A PDF does not match the signed visit.')
+      }
+      return data
+    }))
+  }
+  return { visit, signature, reportData }
 }

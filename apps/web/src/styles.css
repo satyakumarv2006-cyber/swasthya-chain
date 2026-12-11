@@ -19,3 +19,7 @@ video:not([hidden]) { display: block; margin-top: 12px; }
 code { overflow-wrap: anywhere; user-select: all; }
 li { margin-bottom: 12px; }
 time { color: #526a62; font-size: .875rem; }
+fieldset { border: 1px solid #d4e4de; border-radius: 8px; min-width: 0; }
+.report-field { margin: 12px 0; display: grid; gap: 8px; }
+.report-field button { overflow-wrap: anywhere; }
+section > label { margin-top: 12px; }
