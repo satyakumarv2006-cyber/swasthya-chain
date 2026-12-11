@@ -16,7 +16,9 @@ export async function syncPendingVisits() {
       await runStore('visits', 'readwrite', store => store.put({ ...record, syncState: 'rejected' }))
       continue
     }
-    if (!response.ok || (await response.json()).id !== record.visit.id) return
-    await runStore('visits', 'readwrite', store => store.put({ ...record, syncState: 'synced' }))
+    if (!response.ok) return
+    const { id, referralCode, expiresAt } = await response.json()
+    if (id !== record.visit.id) return
+    await runStore('visits', 'readwrite', store => store.put({ ...record, syncState: 'synced', shortCode: referralCode, expiresAt }))
   }
 }

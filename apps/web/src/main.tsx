@@ -5,6 +5,7 @@ import QRCode from 'qrcode'
 import { registerSW } from 'virtual:pwa-register'
 import { createReferral, decode, isVisitQr, makeReferralCode, readReferralCode, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
 import { approveVisit, registerDoctor, verifyApproval, type Doctor } from './passkey'
+import { normalizeShortCode } from './short-code.mjs'
 import { runStore } from './store'
 import { syncPendingVisits, type SyncState } from './sync'
 import './styles.css'
@@ -12,7 +13,7 @@ import './styles.css'
 registerSW()
 
 type Visit = { id: string; createdAt: string; patient: string; summary: string; issuer: string; doctor?: string; details?: string[]; reports?: [string, string, string][] }
-type Record = { visit: Visit; signature: string; reportData?: string[]; syncState?: SyncState }
+type Record = { visit: Visit; signature: string; reportData?: string[]; syncState?: SyncState; shortCode?: string; expiresAt?: string }
 function download(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
@@ -25,13 +26,18 @@ function download(blob: Blob, name: string) {
 function App() {
   const [ready, setReady] = useState(false)
   const [doctor, setDoctor] = useState<Doctor>()
-  const [workspace, setWorkspace] = useState(false)
-  const [patient, setPatient] = useState('Ramesh Demo')
-  const [summary, setSummary] = useState('Demo follow-up at referral clinic.')
+  const [screen, setScreen] = useState<'home' | 'doctor' | 'viewer'>(() =>
+    location.hash === '#doctor' ? 'doctor' : location.hash === '#viewer' ? 'viewer' : 'home',
+  )
+  const [viewed, setViewed] = useState<Record>()
+  const [formVersion, setFormVersion] = useState(0)
+  const [patient, setPatient] = useState('')
+  const [summary, setSummary] = useState('')
   const [details, setDetails] = useState<string[]>(() => detailLabels.map(() => ''))
   const [records, setRecords] = useState<Record[]>([])
   const [status, setStatus] = useState('')
-  const [output, setOutput] = useState<{ code: string; image: string; referralCode: string; bundle?: string }>()
+  const [output, setOutput] = useState<{ code: string; image: string; visitId: string; referralCode: string; bundle?: string }>()
+  const activeVisit = records.find(record => record.visit.id === output?.visitId)
   const [pastedReferral, setPastedReferral] = useState('')
   const [incoming, setIncoming] = useState('')
   const [code, setCode] = useState('')
@@ -40,6 +46,28 @@ function App() {
   const syncing = useRef(false)
   const qrDialog = useRef<HTMLDialogElement>(null)
   const video = useRef<HTMLVideoElement>(null)
+
+  function openScreen(next: 'home' | 'doctor' | 'viewer') {
+    history.replaceState(null, '', next === 'home' ? location.pathname + location.search : '#' + next)
+    setScreen(next)
+  }
+
+  function resetDoctorForm() {
+    setPatient('')
+    setSummary('')
+    setDetails(detailLabels.map(() => ''))
+    setOutput(undefined)
+    setFormVersion(version => version + 1)
+    setStatus('')
+  }
+
+  function resetViewer() {
+    setViewed(undefined)
+    setIncoming('')
+    setCode('')
+    setPastedReferral('')
+    setStatus('')
+  }
 
   async function refresh() {
     const visits = await runStore('visits', 'readonly', store => store.getAll()) as Record[]
@@ -127,7 +155,7 @@ function App() {
       const image = await QRCode.toDataURL(referralCode, { scale: 8, margin: 4, errorCorrectionLevel: 'M' })
       await runStore('visits', 'readwrite', store => store.add({ ...record, reportData, syncState: 'pending' }))
       await refresh()
-      setOutput({ code, image, referralCode, bundle })
+      setOutput({ code, image, visitId: visit.id, referralCode, bundle })
       setStatus('Visit signed, saved, and queued for sync.')
       void syncVisits()
     } catch (error) {
@@ -185,32 +213,9 @@ function App() {
       const payload = await file.text()
       if (!/^swc-files[12]\./.test(payload)) throw Error('Choose a SwasthyaChain report file.')
       setIncoming(payload)
-      setStatus('Report file selected. Enter its transfer code to verify and save.')
+      setStatus('Report file selected. Enter its transfer code to open the report.')
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not read the report file.')
-    }
-  }
-
-  async function shareReferral(referralCode: string) {
-    const file = new File([referralCode], 'swasthya-visit.txt', { type: 'text/plain' })
-    if (navigator.canShare?.({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file] })
-        return
-      } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') return
-      }
-    }
-    download(file, file.name)
-    setStatus('Visit file downloaded. Share it directly with the recipient.')
-  }
-
-  async function openVisitFile(file: File) {
-    try {
-      if (file.size > 2250) throw Error('Choose a SwasthyaChain visit file.')
-      await receiveCode(await file.text())
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not open the visit file.')
     }
   }
 
@@ -223,35 +228,59 @@ function App() {
     }
   }
 
+  async function showVerifiedRecord(record: Record) {
+    const valid = record.signature.startsWith('passkey1.')
+      ? await verifyApproval(record.visit, record.signature)
+      : await verifyVisit(record, await importIssuer(record.visit.issuer))
+    if (!valid) throw Error('The visit signature is invalid.')
+    setViewed(current => current?.signature === record.signature && !record.reportData ? current : record)
+    setStatus('Device signature verified.')
+    setIncoming('')
+    setCode('')
+    setPastedReferral('')
+  }
+
   async function receive(payload: string, unlockCode: string) {
     setBusy(true)
     try {
-      const record = await openReferral(payload, unlockCode) as Record
-      const valid = record.signature.startsWith('passkey1.')
-        ? await verifyApproval(record.visit, record.signature)
-        : await verifyVisit(record, await importIssuer(record.visit.issuer))
-      if (!valid) throw Error('The visit signature is invalid.')
-      try {
-        await runStore('visits', 'readwrite', store => store.add(record))
-        await refresh()
-        setStatus('Device signature verified. Visit saved on this device.')
-      } catch (error) {
-        if (!(error instanceof DOMException) || error.name !== 'ConstraintError') throw error
-        if (record.reportData) {
-          const existing = await runStore('visits', 'readonly', store => store.get(record.visit.id)) as Record
-          if (existing.signature !== record.signature) throw Error('The report file conflicts with the saved visit.')
-          await runStore('visits', 'readwrite', store => store.put({ ...record, syncState: existing.syncState }))
-          await refresh()
-          setStatus('Device signature verified. PDFs added to the existing visit.')
-        } else {
-          setStatus('Device signature verified. This visit is already saved.')
-        }
-      }
-      setIncoming('')
-      setCode('')
-      setPastedReferral('')
+      await showVerifiedRecord(await openReferral(payload, unlockCode) as Record)
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not import this visit.')
+      setStatus(error instanceof Error ? error.message : 'Could not open this visit.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function openEnteredCode(value: string) {
+    if (value.trim().startsWith('swc2.')) {
+      await receiveCode(value)
+      return
+    }
+    const lookupCode = normalizeShortCode(value)
+    if (!lookupCode) {
+      setStatus('Enter the 12-character referral code.')
+      return
+    }
+    if (!navigator.onLine) {
+      setStatus('Connect to the internet to use the short code, or scan the QR offline.')
+      return
+    }
+    setBusy(true)
+    setViewed(undefined)
+    setStatus('Looking up the referral…')
+    try {
+      const response = await fetch('/api/referrals/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: lookupCode }),
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (response.status === 404) throw Error('Referral code not found or expired.')
+      if (!response.ok) throw Error('Could not look up the referral. Try again or scan the QR.')
+      await showVerifiedRecord(await response.json() as Record)
+    } catch (error) {
+      setStatus(error instanceof TypeError ? 'Could not connect. Try again or scan the QR.' :
+        error instanceof Error ? error.message : 'Could not open this referral.')
     } finally {
       setBusy(false)
     }
@@ -264,8 +293,18 @@ function App() {
         <h1>SwasthyaChain</h1>
         <p>Use synthetic patient data for this demo.</p>
       </header>
-      <button type="button" aria-expanded={workspace} onClick={() => setWorkspace(value => !value)}>Doctor workspace</button>
-      {workspace && !doctor && <section>
+      {screen === 'home' && <nav aria-label="Choose a workspace">
+        <div className="qr-actions">
+          <button type="button" onClick={() => openScreen('doctor')}>Doctor Workspace</button>
+          <button type="button" onClick={() => openScreen('viewer')}>View Medical Record</button>
+        </div>
+      </nav>}
+      {screen !== 'home' && <button disabled={busy || scanning} onClick={() => {
+        resetViewer()
+        resetDoctorForm()
+        openScreen('home')
+      }}>Back to home</button>}
+      {screen === 'doctor' && !doctor && <section>
         <h2>Register a demo doctor</h2>
         <form onSubmit={enroll}>
           <label>Doctor name <input name="name" required maxLength={60} /></label>
@@ -274,10 +313,10 @@ function App() {
           <button disabled={busy || scanning}>Register with passkey</button>
         </form>
       </section>}
-      {workspace && doctor && <section>
+      {screen === 'doctor' && doctor && <section>
         <h2>Create a demo visit</h2>
         <p>{doctor.name}</p>
-        <form onSubmit={create}>
+        {!output && <form key={formVersion} onSubmit={create}>
           <label>Patient name <input required maxLength={40} value={patient} onChange={e => setPatient(e.target.value)} /></label>
           <label>Referral summary <textarea required maxLength={120} value={summary} onChange={e => setSummary(e.target.value)} /></label>
           <fieldset>
@@ -294,14 +333,20 @@ function App() {
               </label>
             </div>)}
           </fieldset>
-          <button disabled={!doctor || scanning || busy}>Approve and generate QR</button>
-        </form>
+          <button disabled={busy}>Approve and generate referral</button>
+        </form>}
         {output && <div className="referral">
           <img src={output.image} alt="Encrypted signed visit QR" />
-          <p>Share the QR or visit file privately. Either opens this visit.</p>
+          {activeVisit?.shortCode ? (
+            <p>Online referral code <strong><code>{activeVisit.shortCode}</code></strong></p>
+          ) : activeVisit?.syncState === 'rejected' ? (
+            <p>Upload rejected. Share the QR to open this visit.</p>
+          ) : (
+            <p>The online referral code will appear after sync. You can share the QR now.</p>
+          )}
+          <p>Share the QR or referral code privately. Either opens this visit.</p>
           <div className="qr-actions">
             <button type="button" onClick={() => qrDialog.current?.showModal()}>Enlarge QR</button>
-            <button type="button" onClick={() => void shareReferral(output.referralCode)}>Share visit file</button>
           </div>
           <details>
             <summary>Copy referral code instead</summary>
@@ -320,30 +365,25 @@ function App() {
             <form method="dialog"><button>Close QR</button></form>
             <img src={output.image} alt="Enlarged encrypted visit QR" />
           </dialog>
+          <p><button type="button" onClick={resetDoctorForm}>New patient</button></p>
           {output.bundle && <><p>PDF report file transfer code <code>{output.code}</code></p><p><button type="button" onClick={() =>
             download(new Blob([output.bundle!], { type: 'application/octet-stream' }), 'visit-reports.swc')
           }>Download encrypted report file</button></p></>}
         </div>}
       </section>}
-      <section>
-        <h2>Receive a visit</h2>
+      {screen === 'viewer' && <section>
+        <h2>View Medical Record</h2>
         <p>Doctor identity is unverified in this demo.</p>
         <button disabled={scanning || busy} onClick={scan}>Scan signed visit</button>
-        <label>Open a visit file
-          <input type="file" accept=".txt,text/plain" disabled={scanning || busy} onChange={event => {
-            const file = event.currentTarget.files?.[0]
-            event.currentTarget.value = ''
-            if (file) void openVisitFile(file)
-          }} />
-        </label>
         <details>
-          <summary>Paste a referral code instead</summary>
+          <summary>Enter a referral code</summary>
           <form onSubmit={event => {
           event.preventDefault()
-          void receiveCode(pastedReferral)
+          void openEnteredCode(pastedReferral)
         }}>
-          <label>Or paste the full referral code
-            <textarea rows={3} maxLength={2250} required value={pastedReferral}
+          <label>Referral code
+            <input autoComplete="off" autoCapitalize="characters" spellCheck={false} maxLength={2250}
+              placeholder="XXXX-XXXX-XXXX" required value={pastedReferral}
               onChange={event => setPastedReferral(event.target.value)} />
           </label>
           <button disabled={scanning || busy}>Open referral</button>
@@ -359,13 +399,15 @@ function App() {
         <video ref={video} hidden={!scanning} muted playsInline />
         {incoming && <form onSubmit={event => { event.preventDefault(); void receive(incoming, code) }}>
           <label>Transfer code <input required autoComplete="off" autoCapitalize="none" spellCheck={false} value={code} onChange={e => setCode(e.target.value)} /></label>
-          <button disabled={busy}>Verify and save</button>
+          <button disabled={busy}>Open record</button>
         </form>}
-      </section>
+      </section>}
       {status && <p role="status">{status}</p>}
-      <section>
-        <h2>Visits on this device</h2>
-        {records.length === 0 ? <p>No visits saved.</p> : <ul>{records.map(({ visit, reportData, syncState }) => <li key={visit.id}>
+      {(screen === 'doctor' && doctor || screen === 'viewer' && viewed) && <section>
+        <h2>{screen === 'doctor' ? 'Visits on this device' : 'Medical record'}</h2>
+        {screen === 'viewer' && <button disabled={busy || scanning} onClick={resetViewer}>View another record</button>}
+        <ul>{(screen === 'viewer' ? (viewed ? [viewed] : []) : records.filter(record => record.syncState))
+          .map(({ visit, reportData, syncState, shortCode, expiresAt }) => <li key={visit.id}>
           <strong>{visit.patient}</strong>
           <div>{visit.summary}</div>
           {syncState && <div>{{
@@ -373,6 +415,8 @@ function App() {
             synced: 'Synced to cloud',
             rejected: 'Upload rejected',
           }[syncState]}</div>}
+          {shortCode && expiresAt && Date.parse(expiresAt) > Date.now() &&
+            <div>Online referral code <code>{shortCode}</code></div>}
           {visit.doctor && <div>Submitted by {visit.doctor}</div>}
           {detailLabels.map((label: string, index: number) => {
             const value = visit.details?.[index]
@@ -391,8 +435,8 @@ function App() {
             </div>
           })}
           <time dateTime={visit.createdAt}>{new Date(visit.createdAt).toLocaleString()}</time>
-        </li>)}</ul>}
-      </section>
+        </li>)}</ul>
+      </section>}
     </main>
   )
 }
