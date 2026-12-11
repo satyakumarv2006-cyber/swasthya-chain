@@ -36,12 +36,53 @@ export function verifyVisit(record, key) {
   return crypto.subtle.verify(signatureAlgorithm, key, decode(record.signature), visitBytes(record.visit))
 }
 
-async function transferKey(code, usages) {
-  const bytes = decode(code.trim())
-  if (bytes.length !== 16) throw Error('Enter the transfer code displayed by the sending device.')
-  return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, usages)
+const codeAlphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+
+function newTransferCode() {
+  const symbols = crypto.getRandomValues(new Uint8Array(16))
+  return Array.from(symbols, value => codeAlphabet[value & 31]).join('').match(/.{4}/g).join('-')
 }
 
+async function transferKey(code, usages, legacy) {
+  if (legacy) {
+    const bytes = decode(code.trim())
+    if (bytes.length !== 16) throw Error('Invalid transfer code.')
+    return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, usages)
+  }
+  const normalized = code.toUpperCase().replace(/[\s-]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1')
+  if (normalized.length !== 16 || [...normalized].some(char => !codeAlphabet.includes(char))) {
+    throw Error('Invalid transfer code.')
+  }
+  const key = await crypto.subtle.digest('SHA-256', encoder.encode('swasthya-transfer-v2:' + normalized))
+  return crypto.subtle.importKey('raw', key, 'AES-GCM', false, usages)
+}
+
+export function isVisitQr(value) {
+  return value.startsWith('swc2.') || value.startsWith('swc1.')
+}
+
+async function compress(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'))
+  return new Response(stream).arrayBuffer()
+}
+
+async function decompress(bytes) {
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate')).getReader()
+  const chunks = []
+  let size = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.length
+      if (size > 16_384) throw Error('The visit is too large.')
+      chunks.push(value)
+    }
+  } finally {
+    await reader.cancel()
+  }
+  return new Blob(chunks).arrayBuffer()
+}
 
 export const detailLabels = ['Prescription', 'Tablets and dosage', 'X-ray details', 'Blood test results', 'Blood pressure', 'Blood sugar', 'Other reports']
 export const maxReportBytes = 2 * 1024 * 1024
@@ -64,34 +105,36 @@ export async function prepareReport(file, category) {
 
 async function seal(value, code, prefix) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const key = await transferKey(code, ['encrypt'])
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoder.encode(JSON.stringify(value)))
+  const key = await transferKey(code, ['encrypt'], false)
+  const json = encoder.encode(JSON.stringify(value))
+  const bytes = prefix === 'swc2' ? await compress(json) : json
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes)
   return [prefix, encode(iv), encode(ciphertext)].join('.')
 }
 
 export async function createReferral(record, reports = []) {
-  const code = encode(crypto.getRandomValues(new Uint8Array(16)))
-  const payload = await seal(record, code, 'swc1')
+  const code = newTransferCode()
+  const payload = await seal(record, code, 'swc2')
   if (payload.length > 2200) throw Error('The visit is too long for a QR. Shorten the text and attach detailed reports as PDFs.')
-  const bundle = reports.length ? await seal({ record, reports }, code, 'swc-files1') : undefined
+  const bundle = reports.length ? await seal({ record, reports }, code, 'swc-files2') : undefined
   return { code, payload, bundle }
 }
 
 export async function openReferral(payload, code) {
-  const bundle = payload.startsWith('swc-files1.')
+  const bundle = /^swc-files[12]\./.test(payload)
   if (payload.length > (bundle ? maxBundleLength : 2200)) throw Error('The referral is too large.')
   const parts = payload.split('.')
-  if (parts.length !== 3 || !['swc1', 'swc-files1'].includes(parts[0])) {
+  if (parts.length !== 3 || !['swc1', 'swc2', 'swc-files1', 'swc-files2'].includes(parts[0])) {
     throw Error('Scan a SwasthyaChain visit QR or select an encrypted report file.')
   }
   let plaintext
   try {
-    const key = await transferKey(code, ['decrypt'])
+    const key = await transferKey(code, ['decrypt'], parts[0].endsWith('1'))
     plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(parts[1]) }, key, decode(parts[2]))
   } catch {
     throw Error('Could not unlock this referral. Check the transfer code.')
   }
-  const value = JSON.parse(decoder.decode(plaintext))
+  const value = JSON.parse(decoder.decode(parts[0] === 'swc2' ? await decompress(plaintext) : plaintext))
   const { visit, signature } = bundle ? value.record : value
   validateVisit({ visit, signature })
   const reportData = bundle ? await validateReports(visit, value.reports) : undefined

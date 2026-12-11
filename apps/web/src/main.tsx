@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { BrowserQRCodeReader, type IScannerControls } from '@zxing/browser'
 import QRCode from 'qrcode'
 import { registerSW } from 'virtual:pwa-register'
-import { createReferral, decode, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
+import { createReferral, decode, isVisitQr, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
 import { approveVisit, registerDoctor, verifyApproval, type Doctor } from './passkey'
 import { runStore } from './store'
 import { syncPendingVisits, type SyncState } from './sync'
@@ -37,6 +37,7 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [scanning, setScanning] = useState(false)
   const syncing = useRef(false)
+  const qrDialog = useRef<HTMLDialogElement>(null)
   const video = useRef<HTMLVideoElement>(null)
 
   async function refresh() {
@@ -121,7 +122,7 @@ function App() {
       const record = await approveVisit(visit, doctor)
       const reportData = reports.map(report => report.data)
       const { payload, code, bundle } = await createReferral(record, reportData)
-      const image = await QRCode.toDataURL(payload, { width: 460, errorCorrectionLevel: 'M' })
+      const image = await QRCode.toDataURL(payload, { scale: 8, margin: 4, errorCorrectionLevel: 'M' })
       await runStore('visits', 'readwrite', store => store.add({ ...record, reportData, syncState: 'pending' }))
       await refresh()
       setOutput({ code, image, bundle })
@@ -153,7 +154,7 @@ function App() {
           setScanning(false)
           completed = true
           const value = result.getText()
-          if (!value.startsWith('swc1.')) return setStatus('Scan the signed visit QR.')
+          if (!isVisitQr(value)) return setStatus('Scan the signed visit QR.')
           setIncoming(value)
           setStatus('QR read. Enter the transfer code to open the visit.')
         },
@@ -176,7 +177,7 @@ function App() {
     try {
       if (file.size > 16 * 1024 * 1024) throw Error('The report file is too large.')
       const payload = await file.text()
-      if (!payload.startsWith('swc-files1.')) throw Error('Choose a SwasthyaChain report file.')
+      if (!/^swc-files[12]\./.test(payload)) throw Error('Choose a SwasthyaChain report file.')
       setIncoming(payload)
       setStatus('Report file selected. Enter its transfer code to verify and save.')
     } catch (error) {
@@ -261,6 +262,21 @@ function App() {
           <img src={output.image} alt="Encrypted signed visit QR" />
           <p>Share this transfer code directly with the receiving clinician.</p>
           <code>{output.code}</code>
+          <div className="qr-actions">
+            <button type="button" onClick={() => qrDialog.current?.showModal()}>Enlarge QR</button>
+            <button type="button" onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(output.code)
+                setStatus('Transfer code copied.')
+              } catch {
+                setStatus('Copy unavailable. Enter the displayed code on the receiving device.')
+              }
+            }}>Copy transfer code</button>
+          </div>
+          <dialog ref={qrDialog} className="qr-dialog">
+            <form method="dialog"><button>Close QR</button></form>
+            <img src={output.image} alt="Enlarged encrypted visit QR" />
+          </dialog>
           {output.bundle && <p><button type="button" onClick={() =>
             download(new Blob([output.bundle!], { type: 'application/octet-stream' }), 'visit-reports.swc')
           }>Download encrypted report file</button></p>}
