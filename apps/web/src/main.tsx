@@ -9,6 +9,7 @@ import { normalizeShortCode } from './short-code.mjs'
 import { showGmailButton } from './gmail'
 import { runStore } from './store'
 import { syncPendingVisits, type SyncState } from './sync'
+import { AnchorCheck } from './AnchorCheck'
 import './styles.css'
 
 registerSW()
@@ -508,7 +509,7 @@ function App() {
         <h2>{screen === 'doctor' ? 'Visits on this device' : 'Medical record'}</h2>
         {screen === 'viewer' && <button disabled={busy || scanning} onClick={resetViewer}>View another record</button>}
         <ul>{(screen === 'viewer' ? (viewed ? [viewed] : []) : records.filter(record => record.syncState && record.visit.issuer === doctor?.issuer))
-          .map(({ visit, reportData, syncState, shortCode, expiresAt }) => <li key={visit.id}>
+          .map(({ visit, signature, reportData, syncState, shortCode, expiresAt }) => <li key={visit.id}>
           <strong>{visit.patient}</strong>
           <div>{visit.summary}</div>
           {syncState && <div>{{
@@ -535,6 +536,7 @@ function App() {
               })}
             </div>
           })}
+          {screen === 'viewer' && <AnchorCheck key={signature} visit={visit} signature={signature} />}
           <time dateTime={visit.createdAt}>{new Date(visit.createdAt).toLocaleString()}</time>
         </li>)}</ul>
       </section>}

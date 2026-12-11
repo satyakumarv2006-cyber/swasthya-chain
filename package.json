@@ -5,6 +5,8 @@
     "setup": "npm ci --prefix apps/web && npm ci --prefix apps/api",
     "start": "npm --prefix apps/api start",
     "dev": "npm --prefix apps/web run dev",
-    "build": "npm --prefix apps/web run build"
+    "build": "npm --prefix apps/web run build",
+    "deploy:amoy": "node apps/api/deploy-registry.mjs",
+    "anchor:demo": "node apps/api/anchor-batch.mjs"
   }
 }

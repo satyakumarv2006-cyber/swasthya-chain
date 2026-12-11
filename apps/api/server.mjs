@@ -1,6 +1,7 @@
 import express from 'express'
 import pg from 'pg'
 import { addGmailVerification } from './gmail-verification.mjs'
+import { addAnchorVerification } from './anchors.mjs'
 import { addVisitSync } from './visit-sync.mjs'
 import { fileURLToPath } from 'node:url'
 
@@ -20,6 +21,7 @@ app.get('/api/health', async (_req, res) => {
 })
 
 addVisitSync(app, pool)
+addAnchorVerification(app, pool)
 addGmailVerification(app)
 
 app.use(express.static(fileURLToPath(new URL('../web/dist/', import.meta.url))))
