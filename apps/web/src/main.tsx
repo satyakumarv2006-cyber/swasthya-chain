@@ -12,7 +12,6 @@ registerSW()
 type Visit = { id: string; createdAt: string; patient: string; summary: string; issuer: string; details?: string[]; reports?: [string, string, string][] }
 type Record = { visit: Visit; signature: string; reportData?: string[] }
 type Device = { keys: CryptoKeyPair; issuer: string }
-const pairingPrefix = 'swc-key1.'
 
 async function loadDevice(): Promise<Device> {
   const stored = await runStore('settings', 'readonly', store => store.get('device'))
@@ -41,7 +40,6 @@ function download(blob: Blob, name: string) {
 function App() {
   const [ready, setReady] = useState(false)
   const [device, setDevice] = useState<Device>()
-  const [pairing, setPairing] = useState('')
   const [patient, setPatient] = useState('Ramesh Demo')
   const [summary, setSummary] = useState('Demo follow-up at referral clinic.')
   const [details, setDetails] = useState<string[]>(() => detailLabels.map(() => ''))
@@ -62,7 +60,6 @@ function App() {
   useEffect(() => {
     navigator.serviceWorker?.ready.then(() => setReady(true))
     loadDevice().then(async value => {
-      setPairing(await QRCode.toDataURL(pairingPrefix + value.issuer, { width: 270 }))
       setDevice(value)
       await refresh()
     }).catch(() => setStatus('Local storage is unavailable. Check browser settings and reload.'))
@@ -101,7 +98,7 @@ function App() {
     }
   }
 
-  async function scan(mode: 'pair' | 'visit') {
+  async function scan() {
     if (!video.current) return
     setIncoming('')
     setCode('')
@@ -120,20 +117,9 @@ function App() {
           setScanning(false)
           completed = true
           const value = result.getText()
-          if (mode === 'visit') {
-            if (!value.startsWith('swc1.')) return setStatus('Scan the signed visit QR.')
-            setIncoming(value)
-            setStatus('QR read. Enter the transfer code to unlock and verify it.')
-            return
-          }
-          if (!value.startsWith(pairingPrefix) || value.length > 200) {
-            return setStatus('Scan the clinician’s pairing QR.')
-          }
-          const issuer = value.slice(pairingPrefix.length)
-          importIssuer(issuer).then(key =>
-            runStore('settings', 'readwrite', store => store.put(key, 'issuer:' + issuer)),
-          ).then(() => setStatus('Clinician trusted on this device.'))
-            .catch(() => setStatus('Could not save that clinician’s public key.'))
+          if (!value.startsWith('swc1.')) return setStatus('Scan the signed visit QR.')
+          setIncoming(value)
+          setStatus('QR read. Enter the transfer code to open the visit.')
         },
       )
       if (!completed) timer = window.setTimeout(() => {
@@ -167,14 +153,12 @@ function App() {
     setBusy(true)
     try {
       const record = await openReferral(incoming, code) as Record
-      const key = record.visit.issuer === device?.issuer ? device.keys.publicKey :
-        await runStore('settings', 'readonly', store => store.get('issuer:' + record.visit.issuer))
-      if (!key) throw Error('Pair with the sending clinician before importing their visit.')
+      const key = await importIssuer(record.visit.issuer)
       if (!await verifyVisit(record, key)) throw Error('The visit signature is invalid.')
       try {
         await runStore('visits', 'readwrite', store => store.add(record))
         await refresh()
-        setStatus('Signature verified. Visit saved on this device.')
+        setStatus('Device signature verified. Visit saved on this device.')
       } catch (error) {
         if (!(error instanceof DOMException) || error.name !== 'ConstraintError') throw error
         if (record.reportData) {
@@ -182,9 +166,9 @@ function App() {
           if (existing.signature !== record.signature) throw Error('The report file conflicts with the saved visit.')
           await runStore('visits', 'readwrite', store => store.put(record))
           await refresh()
-          setStatus('Signature verified. PDFs added to the existing visit.')
+          setStatus('Device signature verified. PDFs added to the existing visit.')
         } else {
-          setStatus('Signature verified. This visit is already saved.')
+          setStatus('Device signature verified. This visit is already saved.')
         }
       }
       setIncoming('')
@@ -203,15 +187,6 @@ function App() {
         <h1>SwasthyaChain</h1>
         <p>Use synthetic patient data for this demo.</p>
       </header>
-      <section>
-        <h2>Pair a clinician</h2>
-        <details>
-          <summary>Show this device’s pairing QR</summary>
-          {pairing && <img src={pairing} alt="Clinician pairing QR" />}
-        </details>
-        <p>Scan the pairing QR directly from the clinician’s device.</p>
-        <button disabled={!device || scanning || busy} onClick={() => scan('pair')}>Scan clinician key</button>
-      </section>
       <section>
         <h2>Create a demo visit</h2>
         <form onSubmit={create}>
@@ -244,9 +219,10 @@ function App() {
       </section>
       <section>
         <h2>Receive a visit</h2>
-        <button disabled={!device || scanning || busy} onClick={() => scan('visit')}>Scan signed visit</button>
+        <p>Doctor identity is unverified in this demo.</p>
+        <button disabled={scanning || busy} onClick={scan}>Scan signed visit</button>
         <label>Or open an encrypted report file
-          <input type="file" accept=".swc" disabled={!device || scanning || busy} onChange={event => {
+          <input type="file" accept=".swc" disabled={scanning || busy} onChange={event => {
             const file = event.target.files?.[0]
             event.target.value = ''
             void selectBundle(file)
