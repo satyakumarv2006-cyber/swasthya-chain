@@ -1,0 +1,10 @@
+{
+  "name": "swasthya-chain",
+  "private": true,
+  "scripts": {
+    "setup": "npm ci --prefix apps/web && npm ci --prefix apps/api",
+    "start": "npm --prefix apps/api start",
+    "dev": "npm --prefix apps/web run dev",
+    "build": "npm --prefix apps/web run build"
+  }
+}

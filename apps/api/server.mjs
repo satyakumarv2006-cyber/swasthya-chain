@@ -1,0 +1,21 @@
+import express from 'express'
+import pg from 'pg'
+import { fileURLToPath } from 'node:url'
+
+const app = express()
+const pool = process.env.DATABASE_URL
+  ? new pg.Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 5000 })
+  : null
+
+app.get('/api/health', async (_req, res) => {
+  if (!pool) return res.json({ api: 'ok', database: 'not configured' })
+  try {
+    await pool.query('SELECT 1')
+    res.json({ api: 'ok', database: 'ok' })
+  } catch {
+    res.status(503).json({ api: 'ok', database: 'unavailable' })
+  }
+})
+
+app.use(express.static(fileURLToPath(new URL('../web/dist/', import.meta.url))))
+app.listen(process.env.PORT || 3000, '0.0.0.0')
