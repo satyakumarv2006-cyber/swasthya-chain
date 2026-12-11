@@ -21,8 +21,9 @@ export const generateIssuer = () => crypto.subtle.generateKey(keyAlgorithm, fals
 export const exportIssuer = async key => encode(await crypto.subtle.exportKey('spki', key))
 export const importIssuer = value => crypto.subtle.importKey('spki', decode(value), keyAlgorithm, true, ['verify'])
 
-function visitBytes(visit) {
+export function visitBytes(visit) {
   const fields = [visit.id, visit.createdAt, visit.patient, visit.summary, visit.issuer]
+  if (visit.doctor !== undefined) return encoder.encode(JSON.stringify([3, ...fields, visit.details, visit.reports, visit.doctor]))
   if (visit.details === undefined) return encoder.encode(JSON.stringify([1, ...fields]))
   return encoder.encode(JSON.stringify([2, ...fields, visit.details, visit.reports]))
 }
@@ -97,6 +98,10 @@ export async function openReferral(payload, code) {
       !/^[0-9a-f-]{36}$/i.test(visit.id) || !Number.isFinite(Date.parse(visit.createdAt)) ||
       !visit.patient.trim() || visit.patient.length > 40 || !visit.summary.trim() || visit.summary.length > 120) {
     throw Error('The referral contains an invalid visit.')
+  }
+  if (visit.doctor !== undefined && (typeof visit.doctor !== 'string' || !visit.doctor.trim() ||
+      visit.doctor.length > 60 || !signature.startsWith('passkey1.'))) {
+    throw Error('The visit contains invalid doctor approval.')
   }
   if (visit.details === undefined && visit.reports !== undefined) {
     throw Error('The referral contains unsigned report details.')

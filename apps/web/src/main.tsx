@@ -3,31 +3,15 @@ import { createRoot } from 'react-dom/client'
 import { BrowserQRCodeReader, type IScannerControls } from '@zxing/browser'
 import QRCode from 'qrcode'
 import { registerSW } from 'virtual:pwa-register'
-import { createReferral, decode, detailLabels, maxReports, prepareReport, exportIssuer, generateIssuer, importIssuer, openReferral, signVisit, verifyVisit } from './referral.mjs'
+import { createReferral, decode, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
+import { approveVisit, registerDoctor, verifyApproval, type Doctor } from './passkey'
 import { runStore } from './store'
 import './styles.css'
 
 registerSW()
 
-type Visit = { id: string; createdAt: string; patient: string; summary: string; issuer: string; details?: string[]; reports?: [string, string, string][] }
+type Visit = { id: string; createdAt: string; patient: string; summary: string; issuer: string; doctor?: string; details?: string[]; reports?: [string, string, string][] }
 type Record = { visit: Visit; signature: string; reportData?: string[] }
-type Device = { keys: CryptoKeyPair; issuer: string }
-
-async function loadDevice(): Promise<Device> {
-  const stored = await runStore('settings', 'readonly', store => store.get('device'))
-  if (stored) return stored
-  const keys = await generateIssuer()
-  const device = { keys, issuer: await exportIssuer(keys.publicKey) }
-  try {
-    await runStore('settings', 'readwrite', store => store.add(device, 'device'))
-    return device
-  } catch (error) {
-    const existing = await runStore('settings', 'readonly', store => store.get('device'))
-    if (existing) return existing
-    throw error
-  }
-}
-
 function download(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
@@ -39,7 +23,8 @@ function download(blob: Blob, name: string) {
 
 function App() {
   const [ready, setReady] = useState(false)
-  const [device, setDevice] = useState<Device>()
+  const [doctor, setDoctor] = useState<Doctor>()
+  const [workspace, setWorkspace] = useState(false)
   const [patient, setPatient] = useState('Ramesh Demo')
   const [summary, setSummary] = useState('Demo follow-up at referral clinic.')
   const [details, setDetails] = useState<string[]>(() => detailLabels.map(() => ''))
@@ -59,15 +44,35 @@ function App() {
 
   useEffect(() => {
     navigator.serviceWorker?.ready.then(() => setReady(true))
-    loadDevice().then(async value => {
-      setDevice(value)
+    runStore('settings', 'readonly', store => store.get('doctor')).then(async value => {
+      setDoctor(value)
       await refresh()
     }).catch(() => setStatus('Local storage is unavailable. Check browser settings and reload.'))
   }, [])
 
+  async function enroll(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const name = String(form.get('name')).trim()
+    const phone = String(form.get('phone')).trim()
+    const registration = String(form.get('registration')).trim()
+    if (!name || !phone || !registration) return
+    setBusy(true)
+    try {
+      const profile = await registerDoctor(name, phone, registration)
+      await runStore('settings', 'readwrite', store => store.add(profile, 'doctor'))
+      setDoctor(profile)
+      setStatus('Demo doctor passkey registered on this device.')
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Doctor enrollment failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function create(event: React.FormEvent) {
     event.preventDefault()
-    if (!device || !patient.trim() || !summary.trim()) return
+    if (!doctor || !patient.trim() || !summary.trim()) return
     const form = new FormData(event.currentTarget as HTMLFormElement)
     setBusy(true)
     setOutput(undefined)
@@ -79,11 +84,11 @@ function App() {
       const reports = await Promise.all(selected.map(({ file, category }) => prepareReport(file, category)))
       const visit = {
         id: crypto.randomUUID(), createdAt: new Date().toISOString(), patient: patient.trim(),
-        summary: summary.trim(), issuer: device.issuer,
+        summary: summary.trim(), issuer: doctor.issuer, doctor: doctor.name,
         details: details.map(value => value.trim()),
         reports: reports.map(report => report.descriptor),
       }
-      const record = await signVisit(visit, device.keys.privateKey)
+      const record = await approveVisit(visit, doctor)
       const reportData = reports.map(report => report.data)
       const { payload, code, bundle } = await createReferral(record, reportData)
       const image = await QRCode.toDataURL(payload, { width: 460, errorCorrectionLevel: 'M' })
@@ -153,8 +158,10 @@ function App() {
     setBusy(true)
     try {
       const record = await openReferral(incoming, code) as Record
-      const key = await importIssuer(record.visit.issuer)
-      if (!await verifyVisit(record, key)) throw Error('The visit signature is invalid.')
+      const valid = record.signature.startsWith('passkey1.')
+        ? await verifyApproval(record.visit, record.signature)
+        : await verifyVisit(record, await importIssuer(record.visit.issuer))
+      if (!valid) throw Error('The visit signature is invalid.')
       try {
         await runStore('visits', 'readwrite', store => store.add(record))
         await refresh()
@@ -187,8 +194,19 @@ function App() {
         <h1>SwasthyaChain</h1>
         <p>Use synthetic patient data for this demo.</p>
       </header>
-      <section>
+      <button type="button" aria-expanded={workspace} onClick={() => setWorkspace(value => !value)}>Doctor workspace</button>
+      {workspace && !doctor && <section>
+        <h2>Register a demo doctor</h2>
+        <form onSubmit={enroll}>
+          <label>Doctor name <input name="name" required maxLength={60} /></label>
+          <label>Phone number <input name="phone" type="tel" required maxLength={24} /></label>
+          <label>Medical registration number <input name="registration" required maxLength={40} /></label>
+          <button disabled={busy || scanning}>Register with passkey</button>
+        </form>
+      </section>}
+      {workspace && doctor && <section>
         <h2>Create a demo visit</h2>
+        <p>{doctor.name}</p>
         <form onSubmit={create}>
           <label>Patient name <input required maxLength={40} value={patient} onChange={e => setPatient(e.target.value)} /></label>
           <label>Referral summary <textarea required maxLength={120} value={summary} onChange={e => setSummary(e.target.value)} /></label>
@@ -206,7 +224,7 @@ function App() {
               </label>
             </div>)}
           </fieldset>
-          <button disabled={!device || scanning || busy}>Sign visit and generate QR</button>
+          <button disabled={!doctor || scanning || busy}>Approve and generate QR</button>
         </form>
         {output && <div className="referral">
           <img src={output.image} alt="Encrypted signed visit QR" />
@@ -216,7 +234,7 @@ function App() {
             download(new Blob([output.bundle!], { type: 'application/octet-stream' }), 'visit-reports.swc')
           }>Download encrypted report file</button></p>}
         </div>}
-      </section>
+      </section>}
       <section>
         <h2>Receive a visit</h2>
         <p>Doctor identity is unverified in this demo.</p>
@@ -240,6 +258,7 @@ function App() {
         {records.length === 0 ? <p>No visits saved.</p> : <ul>{records.map(({ visit, reportData }) => <li key={visit.id}>
           <strong>{visit.patient}</strong>
           <div>{visit.summary}</div>
+          {visit.doctor && <div>Submitted by {visit.doctor}</div>}
           {detailLabels.map((label: string, index: number) => {
             const value = visit.details?.[index]
             const files = visit.reports?.map(([category, name], position) => ({ category, name, position }))
