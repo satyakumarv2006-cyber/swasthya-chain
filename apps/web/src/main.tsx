@@ -191,6 +191,29 @@ function App() {
     }
   }
 
+  async function shareReferral(referralCode: string) {
+    const file = new File([referralCode], 'swasthya-visit.txt', { type: 'text/plain' })
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] })
+        return
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+      }
+    }
+    download(file, file.name)
+    setStatus('Visit file downloaded. Share it directly with the recipient.')
+  }
+
+  async function openVisitFile(file: File) {
+    try {
+      if (file.size > 2250) throw Error('Choose a SwasthyaChain visit file.')
+      await receiveCode(await file.text())
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not open the visit file.')
+    }
+  }
+
   async function receiveCode(value: string) {
     try {
       const { payload, code: unlockCode } = readReferralCode(value)
@@ -275,9 +298,13 @@ function App() {
         </form>
         {output && <div className="referral">
           <img src={output.image} alt="Encrypted signed visit QR" />
-          <p>Anyone with the QR or full referral code can open this visit. Share it privately.</p>
+          <p>Share the QR or visit file privately. Either opens this visit.</p>
           <div className="qr-actions">
             <button type="button" onClick={() => qrDialog.current?.showModal()}>Enlarge QR</button>
+            <button type="button" onClick={() => void shareReferral(output.referralCode)}>Share visit file</button>
+          </div>
+          <details>
+            <summary>Copy referral code instead</summary>
             <button type="button" onClick={async () => {
               try {
                 await navigator.clipboard.writeText(output.referralCode)
@@ -286,9 +313,6 @@ function App() {
                 setStatus('Copy unavailable. Select the full referral code below.')
               }
             }}>Copy referral code</button>
-          </div>
-          <details>
-            <summary>Show full referral code</summary>
             <textarea aria-label="Full referral code" readOnly value={output.referralCode}
               onFocus={event => event.currentTarget.select()} />
           </details>
@@ -305,7 +329,16 @@ function App() {
         <h2>Receive a visit</h2>
         <p>Doctor identity is unverified in this demo.</p>
         <button disabled={scanning || busy} onClick={scan}>Scan signed visit</button>
-        <form onSubmit={event => {
+        <label>Open a visit file
+          <input type="file" accept=".txt,text/plain" disabled={scanning || busy} onChange={event => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (file) void openVisitFile(file)
+          }} />
+        </label>
+        <details>
+          <summary>Paste a referral code instead</summary>
+          <form onSubmit={event => {
           event.preventDefault()
           void receiveCode(pastedReferral)
         }}>
@@ -315,6 +348,7 @@ function App() {
           </label>
           <button disabled={scanning || busy}>Open referral</button>
         </form>
+        </details>
         <label>Or open an encrypted report file
           <input type="file" accept=".swc" disabled={scanning || busy} onChange={event => {
             const file = event.target.files?.[0]
