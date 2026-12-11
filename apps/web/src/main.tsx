@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { BrowserQRCodeReader, type IScannerControls } from '@zxing/browser'
 import QRCode from 'qrcode'
 import { registerSW } from 'virtual:pwa-register'
-import { createReferral, decode, isVisitQr, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
+import { createReferral, decode, isVisitQr, makeReferralCode, readReferralCode, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
 import { approveVisit, registerDoctor, verifyApproval, type Doctor } from './passkey'
 import { runStore } from './store'
 import { syncPendingVisits, type SyncState } from './sync'
@@ -31,7 +31,8 @@ function App() {
   const [details, setDetails] = useState<string[]>(() => detailLabels.map(() => ''))
   const [records, setRecords] = useState<Record[]>([])
   const [status, setStatus] = useState('')
-  const [output, setOutput] = useState<{ code: string; image: string; bundle?: string }>()
+  const [output, setOutput] = useState<{ code: string; image: string; referralCode: string; bundle?: string }>()
+  const [pastedReferral, setPastedReferral] = useState('')
   const [incoming, setIncoming] = useState('')
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
@@ -122,10 +123,11 @@ function App() {
       const record = await approveVisit(visit, doctor)
       const reportData = reports.map(report => report.data)
       const { payload, code, bundle } = await createReferral(record, reportData)
-      const image = await QRCode.toDataURL(payload, { scale: 8, margin: 4, errorCorrectionLevel: 'M' })
+      const referralCode = makeReferralCode(payload, code)
+      const image = await QRCode.toDataURL(referralCode, { scale: 8, margin: 4, errorCorrectionLevel: 'M' })
       await runStore('visits', 'readwrite', store => store.add({ ...record, reportData, syncState: 'pending' }))
       await refresh()
-      setOutput({ code, image, bundle })
+      setOutput({ code, image, referralCode, bundle })
       setStatus('Visit signed, saved, and queued for sync.')
       void syncVisits()
     } catch (error) {
@@ -154,6 +156,10 @@ function App() {
           setScanning(false)
           completed = true
           const value = result.getText()
+          if (value.includes('~')) {
+            void receiveCode(value)
+            return
+          }
           if (!isVisitQr(value)) return setStatus('Scan the signed visit QR.')
           setIncoming(value)
           setStatus('QR read. Enter the transfer code to open the visit.')
@@ -185,11 +191,19 @@ function App() {
     }
   }
 
-  async function receive(event: React.FormEvent) {
-    event.preventDefault()
+  async function receiveCode(value: string) {
+    try {
+      const { payload, code: unlockCode } = readReferralCode(value)
+      await receive(payload, unlockCode)
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Invalid referral code.')
+    }
+  }
+
+  async function receive(payload: string, unlockCode: string) {
     setBusy(true)
     try {
-      const record = await openReferral(incoming, code) as Record
+      const record = await openReferral(payload, unlockCode) as Record
       const valid = record.signature.startsWith('passkey1.')
         ? await verifyApproval(record.visit, record.signature)
         : await verifyVisit(record, await importIssuer(record.visit.issuer))
@@ -212,6 +226,7 @@ function App() {
       }
       setIncoming('')
       setCode('')
+      setPastedReferral('')
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not import this visit.')
     } finally {
@@ -260,32 +275,46 @@ function App() {
         </form>
         {output && <div className="referral">
           <img src={output.image} alt="Encrypted signed visit QR" />
-          <p>Share this transfer code directly with the receiving clinician.</p>
-          <code>{output.code}</code>
+          <p>Anyone with the QR or full referral code can open this visit. Share it privately.</p>
           <div className="qr-actions">
             <button type="button" onClick={() => qrDialog.current?.showModal()}>Enlarge QR</button>
             <button type="button" onClick={async () => {
               try {
-                await navigator.clipboard.writeText(output.code)
-                setStatus('Transfer code copied.')
+                await navigator.clipboard.writeText(output.referralCode)
+                setStatus('Referral code copied.')
               } catch {
-                setStatus('Copy unavailable. Enter the displayed code on the receiving device.')
+                setStatus('Copy unavailable. Select the full referral code below.')
               }
-            }}>Copy transfer code</button>
+            }}>Copy referral code</button>
           </div>
+          <details>
+            <summary>Show full referral code</summary>
+            <textarea aria-label="Full referral code" readOnly value={output.referralCode}
+              onFocus={event => event.currentTarget.select()} />
+          </details>
           <dialog ref={qrDialog} className="qr-dialog">
             <form method="dialog"><button>Close QR</button></form>
             <img src={output.image} alt="Enlarged encrypted visit QR" />
           </dialog>
-          {output.bundle && <p><button type="button" onClick={() =>
+          {output.bundle && <><p>PDF report file transfer code <code>{output.code}</code></p><p><button type="button" onClick={() =>
             download(new Blob([output.bundle!], { type: 'application/octet-stream' }), 'visit-reports.swc')
-          }>Download encrypted report file</button></p>}
+          }>Download encrypted report file</button></p></>}
         </div>}
       </section>}
       <section>
         <h2>Receive a visit</h2>
         <p>Doctor identity is unverified in this demo.</p>
         <button disabled={scanning || busy} onClick={scan}>Scan signed visit</button>
+        <form onSubmit={event => {
+          event.preventDefault()
+          void receiveCode(pastedReferral)
+        }}>
+          <label>Or paste the full referral code
+            <textarea rows={3} maxLength={2250} required value={pastedReferral}
+              onChange={event => setPastedReferral(event.target.value)} />
+          </label>
+          <button disabled={scanning || busy}>Open referral</button>
+        </form>
         <label>Or open an encrypted report file
           <input type="file" accept=".swc" disabled={scanning || busy} onChange={event => {
             const file = event.target.files?.[0]
@@ -294,7 +323,7 @@ function App() {
           }} />
         </label>
         <video ref={video} hidden={!scanning} muted playsInline />
-        {incoming && <form onSubmit={receive}>
+        {incoming && <form onSubmit={event => { event.preventDefault(); void receive(incoming, code) }}>
           <label>Transfer code <input required autoComplete="off" autoCapitalize="none" spellCheck={false} value={code} onChange={e => setCode(e.target.value)} /></label>
           <button disabled={busy}>Verify and save</button>
         </form>}

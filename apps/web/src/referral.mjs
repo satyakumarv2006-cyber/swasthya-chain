@@ -61,6 +61,19 @@ export function isVisitQr(value) {
   return value.startsWith('swc2.') || value.startsWith('swc1.')
 }
 
+export function makeReferralCode(payload, code) {
+  return payload + '~' + code.replaceAll('-', '')
+}
+
+export function readReferralCode(value) {
+  const [payload, code, ...extra] = value.trim().split('~')
+  if (extra.length || !/^swc2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(payload) ||
+      payload.length > 2200 || !/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code ?? '')) {
+    throw Error('Paste the full referral code from the sending device.')
+  }
+  return { payload, code }
+}
+
 async function compress(bytes) {
   const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'))
   return new Response(stream).arrayBuffer()
