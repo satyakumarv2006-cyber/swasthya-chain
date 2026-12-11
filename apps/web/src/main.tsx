@@ -6,6 +6,7 @@ import { registerSW } from 'virtual:pwa-register'
 import { createReferral, decode, isVisitQr, makeReferralCode, readReferralCode, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
 import { approveVisit, registerDoctor, unlockDoctor, verifyApproval, type Doctor } from './passkey'
 import { normalizeShortCode } from './short-code.mjs'
+import { showGmailButton } from './gmail'
 import { runStore } from './store'
 import { syncPendingVisits, type SyncState } from './sync'
 import './styles.css'
@@ -25,7 +26,10 @@ function download(blob: Blob, name: string) {
 
 function App() {
   const [ready, setReady] = useState(false)
-  const [doctor, setDoctor] = useState<Doctor>()
+  const [doctor, setDoctor] = useState<Doctor & { verifiedEmail?: string }>()
+  const [verifiedEmail, setVerifiedEmail] = useState('')
+  const [gmailReady, setGmailReady] = useState(false)
+  const gmailButton = useRef<HTMLDivElement>(null)
   const [doctorUnlocked, setDoctorUnlocked] = useState(false)
   const [profileReady, setProfileReady] = useState(false)
   const [screen, setScreen] = useState<'home' | 'doctor' | 'viewer'>(() =>
@@ -51,6 +55,10 @@ function App() {
   const video = useRef<HTMLVideoElement>(null)
 
   function openScreen(next: 'home' | 'doctor' | 'viewer') {
+    if (next !== 'doctor') {
+      setVerifiedEmail('')
+      setGmailReady(false)
+    }
     if (next !== 'viewer') lastReferral.current = undefined
     history.replaceState(null, '', next === 'home' ? location.pathname + location.search : '#' + next)
     setScreen(next)
@@ -115,16 +123,39 @@ function App() {
       .finally(() => setProfileReady(true))
   }, [])
 
+  async function startGmailVerification() {
+    const target = gmailButton.current
+    if (!target) return
+    setBusy(true)
+    setStatus('')
+    setGmailReady(false)
+    try {
+      await showGmailButton(target, email => {
+        setVerifiedEmail(email)
+        setStatus('')
+      }, message => {
+        target.replaceChildren()
+        setGmailReady(false)
+        setStatus(message)
+      })
+      setGmailReady(true)
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Gmail verification failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function enroll(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const name = String(form.get('name')).trim()
     const phone = String(form.get('phone')).trim()
     const registration = String(form.get('registration')).trim()
-    if (!name || !phone || !registration) return
+    if (!name || !phone || !registration || !verifiedEmail) return
     setBusy(true)
     try {
-      const profile = await registerDoctor(name, phone, registration)
+      const profile = { ...await registerDoctor(name, phone, registration), verifiedEmail }
       await runStore('settings', 'readwrite', store => store.add(profile, 'doctor'))
       setDoctor(profile)
       setDoctorUnlocked(true)
@@ -335,11 +366,15 @@ function App() {
       }}>Back to home</button>}
       {screen === 'doctor' && profileReady && !doctor && <section>
         <h2>Register a demo doctor</h2>
+        {verifiedEmail ? <p>Verified Gmail: {verifiedEmail}</p> : <>
+          {!gmailReady && <button type="button" disabled={busy} onClick={startGmailVerification}>Verify Gmail</button>}
+          <div ref={gmailButton} />
+        </>}
         <form onSubmit={enroll}>
           <label>Doctor name <input name="name" required maxLength={60} /></label>
           <label>Phone number <input name="phone" type="tel" required maxLength={24} /></label>
           <label>Medical registration number <input name="registration" required maxLength={40} /></label>
-          <button disabled={busy || scanning}>Register with passkey</button>
+          <button disabled={busy || scanning || !verifiedEmail}>Register with passkey</button>
         </form>
       </section>}
       {screen === 'doctor' && doctor && !doctorUnlocked && <section>
