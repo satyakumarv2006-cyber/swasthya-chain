@@ -6,12 +6,13 @@ import { registerSW } from 'virtual:pwa-register'
 import { createReferral, decode, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
 import { approveVisit, registerDoctor, verifyApproval, type Doctor } from './passkey'
 import { runStore } from './store'
+import { syncPendingVisits, type SyncState } from './sync'
 import './styles.css'
 
 registerSW()
 
 type Visit = { id: string; createdAt: string; patient: string; summary: string; issuer: string; doctor?: string; details?: string[]; reports?: [string, string, string][] }
-type Record = { visit: Visit; signature: string; reportData?: string[] }
+type Record = { visit: Visit; signature: string; reportData?: string[]; syncState?: SyncState }
 function download(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
@@ -35,12 +36,41 @@ function App() {
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [scanning, setScanning] = useState(false)
+  const syncing = useRef(false)
   const video = useRef<HTMLVideoElement>(null)
 
   async function refresh() {
     const visits = await runStore('visits', 'readonly', store => store.getAll()) as Record[]
     setRecords(visits.sort((a, b) => b.visit.createdAt.localeCompare(a.visit.createdAt)))
   }
+
+  async function syncVisits() {
+    if (!navigator.onLine || syncing.current) return
+    syncing.current = true
+    try {
+      await syncPendingVisits()
+    } catch {
+      // Network interruptions leave pending visits queued for the next attempt.
+    } finally {
+      syncing.current = false
+      await refresh().catch(() => setStatus('Could not read saved visits.'))
+    }
+  }
+
+  useEffect(() => {
+    const resume = () => {
+      if (document.visibilityState === 'visible') void syncVisits()
+    }
+    window.addEventListener('online', resume)
+    document.addEventListener('visibilitychange', resume)
+    const interval = window.setInterval(resume, 30_000)
+    resume()
+    return () => {
+      window.removeEventListener('online', resume)
+      document.removeEventListener('visibilitychange', resume)
+      window.clearInterval(interval)
+    }
+  }, [])
 
   useEffect(() => {
     navigator.serviceWorker?.ready.then(() => setReady(true))
@@ -92,10 +122,11 @@ function App() {
       const reportData = reports.map(report => report.data)
       const { payload, code, bundle } = await createReferral(record, reportData)
       const image = await QRCode.toDataURL(payload, { width: 460, errorCorrectionLevel: 'M' })
-      await runStore('visits', 'readwrite', store => store.add({ ...record, reportData }))
+      await runStore('visits', 'readwrite', store => store.add({ ...record, reportData, syncState: 'pending' }))
       await refresh()
       setOutput({ code, image, bundle })
-      setStatus('Visit signed and saved on this device.')
+      setStatus('Visit signed, saved, and queued for sync.')
+      void syncVisits()
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not create the visit.')
     } finally {
@@ -171,7 +202,7 @@ function App() {
         if (record.reportData) {
           const existing = await runStore('visits', 'readonly', store => store.get(record.visit.id)) as Record
           if (existing.signature !== record.signature) throw Error('The report file conflicts with the saved visit.')
-          await runStore('visits', 'readwrite', store => store.put(record))
+          await runStore('visits', 'readwrite', store => store.put({ ...record, syncState: existing.syncState }))
           await refresh()
           setStatus('Device signature verified. PDFs added to the existing visit.')
         } else {
@@ -255,9 +286,14 @@ function App() {
       {status && <p role="status">{status}</p>}
       <section>
         <h2>Visits on this device</h2>
-        {records.length === 0 ? <p>No visits saved.</p> : <ul>{records.map(({ visit, reportData }) => <li key={visit.id}>
+        {records.length === 0 ? <p>No visits saved.</p> : <ul>{records.map(({ visit, reportData, syncState }) => <li key={visit.id}>
           <strong>{visit.patient}</strong>
           <div>{visit.summary}</div>
+          {syncState && <div>{{
+            pending: 'Waiting to sync',
+            synced: 'Synced to cloud',
+            rejected: 'Upload rejected',
+          }[syncState]}</div>}
           {visit.doctor && <div>Submitted by {visit.doctor}</div>}
           {detailLabels.map((label: string, index: number) => {
             const value = visit.details?.[index]

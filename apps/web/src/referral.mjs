@@ -93,9 +93,15 @@ export async function openReferral(payload, code) {
   }
   const value = JSON.parse(decoder.decode(plaintext))
   const { visit, signature } = bundle ? value.record : value
+  validateVisit({ visit, signature })
+  const reportData = bundle ? await validateReports(visit, value.reports) : undefined
+  return { visit, signature, reportData }
+}
+
+export function validateVisit({ visit, signature }) {
   if (!visit || typeof signature !== 'string' ||
       !['id', 'createdAt', 'patient', 'summary', 'issuer'].every(field => typeof visit[field] === 'string') ||
-      !/^[0-9a-f-]{36}$/i.test(visit.id) || !Number.isFinite(Date.parse(visit.createdAt)) ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(visit.id) || !Number.isFinite(Date.parse(visit.createdAt)) ||
       !visit.patient.trim() || visit.patient.length > 40 || !visit.summary.trim() || visit.summary.length > 120) {
     throw Error('The referral contains an invalid visit.')
   }
@@ -114,19 +120,21 @@ export async function openReferral(payload, code) {
          typeof item[1] === 'string' && item[1].length <= 60 && /^[\w-]{43}$/.test(item[2])))) {
     throw Error('The referral contains invalid report details.')
   }
-  let reportData
-  if (bundle) {
-    if (!visit.reports?.length || !Array.isArray(value.reports) || value.reports.length !== visit.reports.length) {
-      throw Error('The report file does not match the signed visit.')
-    }
-    reportData = await Promise.all(value.reports.map(async (data, index) => {
-      const bytes = decode(data)
-      checkPdf(bytes)
-      if (encode(await crypto.subtle.digest('SHA-256', bytes)) !== visit.reports[index][2]) {
-        throw Error('A PDF does not match the signed visit.')
-      }
-      return data
-    }))
+}
+
+export async function validateReports(visit, reports) {
+  if (!Array.isArray(reports) || reports.length !== (visit.reports?.length ?? 0)) {
+    throw Error('The report file does not match the signed visit.')
   }
-  return { visit, signature, reportData }
+  return Promise.all(reports.map(async (data, index) => {
+    if (typeof data !== 'string' || data.length > Math.ceil(maxReportBytes * 4 / 3)) {
+      throw Error('Choose a PDF file of 2 MB or less.')
+    }
+    const bytes = decode(data)
+    checkPdf(bytes)
+    if (encode(await crypto.subtle.digest('SHA-256', bytes)) !== visit.reports[index][2]) {
+      throw Error('A PDF does not match the signed visit.')
+    }
+    return data
+  }))
 }

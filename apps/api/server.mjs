@@ -1,5 +1,6 @@
 import express from 'express'
 import pg from 'pg'
+import { addVisitSync } from './visit-sync.mjs'
 import { fileURLToPath } from 'node:url'
 
 const app = express()
@@ -16,6 +17,8 @@ app.get('/api/health', async (_req, res) => {
     res.status(503).json({ api: 'ok', database: 'unavailable' })
   }
 })
+
+addVisitSync(app, pool)
 
 app.use(express.static(fileURLToPath(new URL('../web/dist/', import.meta.url))))
 app.listen(process.env.PORT || 3000, '0.0.0.0')
