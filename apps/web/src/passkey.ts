@@ -1,6 +1,6 @@
 import { decode, encode, visitBytes } from './referral.mjs'
 
-import { verifyApproval as verifyAtOrigin } from './verify-approval.mjs'
+import { verifyApproval as verifyAtOrigin, verifyPasskeyAssertion } from './verify-approval.mjs'
 
 const hash = async bytes => new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
 
@@ -20,17 +20,29 @@ export async function registerDoctor(name: string, phone: string, registration: 
 
 export type Doctor = Awaited<ReturnType<typeof registerDoctor>>
 
-export async function approveVisit(visit: Parameters<typeof visitBytes>[0], doctor: Doctor) {
+async function requestAssertion(doctor: Doctor, challenge: Uint8Array<ArrayBuffer>) {
   const credential = await navigator.credentials.get({ publicKey: {
-    challenge: await hash(visitBytes(visit)),
+    challenge,
     rpId: location.hostname,
     allowCredentials: [{ type: 'public-key', id: decode(doctor.id) }],
     userVerification: 'required',
   } }) as PublicKeyCredential | null
   if (!credential || encode(credential.rawId) !== doctor.id) throw Error('Use the enrolled doctor passkey.')
   const response = credential.response as AuthenticatorAssertionResponse
-  const signature = ['passkey1', encode(response.authenticatorData), encode(response.clientDataJSON),
+  return ['passkey1', encode(response.authenticatorData), encode(response.clientDataJSON),
     encode(response.signature)].join('.')
+}
+
+export async function unlockDoctor(doctor: Doctor) {
+  const challenge = crypto.getRandomValues(new Uint8Array(32))
+  const signature = await requestAssertion(doctor, challenge)
+  if (!await verifyPasskeyAssertion(doctor.issuer, signature, location.origin, challenge)) {
+    throw Error('Doctor passkey could not be verified.')
+  }
+}
+
+export async function approveVisit(visit: Parameters<typeof visitBytes>[0], doctor: Doctor) {
+  const signature = await requestAssertion(doctor, await hash(visitBytes(visit)))
   if (!await verifyApproval(visit, signature)) throw Error('Visit approval could not be verified.')
   return { visit, signature }
 }

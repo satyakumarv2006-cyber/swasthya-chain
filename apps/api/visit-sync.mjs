@@ -45,7 +45,7 @@ export function addVisitSync(app, pool) {
     try {
       await ensureSchema()
       const result = await pool.query(`
-        SELECT v.visit, v.approval AS signature
+        SELECT v.visit, v.approval AS signature, c.expires_at AS "expiresAt"
         FROM demo_referral_codes c JOIN demo_synced_visits v ON v.id = c.visit_id
         WHERE c.code = $1 AND c.expires_at > now()
       `, [code])

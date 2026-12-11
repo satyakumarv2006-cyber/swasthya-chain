@@ -24,8 +24,13 @@ function rawSignature(der) {
 }
 
 export async function verifyApproval(visit, signature, origin) {
+  if (!visit.doctor) return false
+  return verifyPasskeyAssertion(visit.issuer, signature, origin, await hash(visitBytes(visit)))
+}
+
+export async function verifyPasskeyAssertion(issuer, signature, origin, challenge) {
   const [version, auth, client, signed, ...extra] = signature.split('.')
-  if (version !== 'passkey1' || !auth || !client || !signed || extra.length || !visit.doctor) return false
+  if (version !== 'passkey1' || !auth || !client || !signed || extra.length) return false
   const authData = decode(auth)
   const clientData = decode(client)
   const data = JSON.parse(decoder.decode(clientData))
@@ -33,10 +38,10 @@ export async function verifyApproval(visit, signature, origin) {
   if (authData.length < 37 || (authData[32] & 5) !== 5 ||
       !rpHash.every((byte, index) => authData[index] === byte) ||
       data.type !== 'webauthn.get' || data.origin !== origin || data.crossOrigin === true ||
-      data.challenge !== encode(await hash(visitBytes(visit)))) return false
+      data.challenge !== encode(challenge)) return false
   const message = new Uint8Array(authData.length + 32)
   message.set(authData)
   message.set(await hash(clientData), authData.length)
-  return crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importIssuer(visit.issuer),
+  return crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importIssuer(issuer),
     rawSignature(decode(signed)), message)
 }

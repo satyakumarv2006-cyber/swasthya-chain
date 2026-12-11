@@ -4,7 +4,7 @@ import { BrowserQRCodeReader, type IScannerControls } from '@zxing/browser'
 import QRCode from 'qrcode'
 import { registerSW } from 'virtual:pwa-register'
 import { createReferral, decode, isVisitQr, makeReferralCode, readReferralCode, detailLabels, maxReports, prepareReport, importIssuer, openReferral, verifyVisit } from './referral.mjs'
-import { approveVisit, registerDoctor, verifyApproval, type Doctor } from './passkey'
+import { approveVisit, registerDoctor, unlockDoctor, verifyApproval, type Doctor } from './passkey'
 import { normalizeShortCode } from './short-code.mjs'
 import { runStore } from './store'
 import { syncPendingVisits, type SyncState } from './sync'
@@ -26,6 +26,8 @@ function download(blob: Blob, name: string) {
 function App() {
   const [ready, setReady] = useState(false)
   const [doctor, setDoctor] = useState<Doctor>()
+  const [doctorUnlocked, setDoctorUnlocked] = useState(false)
+  const [profileReady, setProfileReady] = useState(false)
   const [screen, setScreen] = useState<'home' | 'doctor' | 'viewer'>(() =>
     location.hash === '#doctor' ? 'doctor' : location.hash === '#viewer' ? 'viewer' : 'home',
   )
@@ -36,18 +38,20 @@ function App() {
   const [details, setDetails] = useState<string[]>(() => detailLabels.map(() => ''))
   const [records, setRecords] = useState<Record[]>([])
   const [status, setStatus] = useState('')
-  const [output, setOutput] = useState<{ code: string; image: string; visitId: string; referralCode: string; bundle?: string }>()
+  const [output, setOutput] = useState<{ image: string; visitId: string; referralCode: string }>()
   const activeVisit = records.find(record => record.visit.id === output?.visitId)
   const [pastedReferral, setPastedReferral] = useState('')
   const [incoming, setIncoming] = useState('')
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [scanning, setScanning] = useState(false)
+  const lastReferral = useRef<{ code: string; record: Record; expiresAt: number } | undefined>(undefined)
   const syncing = useRef(false)
   const qrDialog = useRef<HTMLDialogElement>(null)
   const video = useRef<HTMLVideoElement>(null)
 
   function openScreen(next: 'home' | 'doctor' | 'viewer') {
+    if (next !== 'viewer') lastReferral.current = undefined
     history.replaceState(null, '', next === 'home' ? location.pathname + location.search : '#' + next)
     setScreen(next)
   }
@@ -108,6 +112,7 @@ function App() {
       setDoctor(value)
       await refresh()
     }).catch(() => setStatus('Local storage is unavailable. Check browser settings and reload.'))
+      .finally(() => setProfileReady(true))
   }, [])
 
   async function enroll(event: React.FormEvent<HTMLFormElement>) {
@@ -122,6 +127,7 @@ function App() {
       const profile = await registerDoctor(name, phone, registration)
       await runStore('settings', 'readwrite', store => store.add(profile, 'doctor'))
       setDoctor(profile)
+      setDoctorUnlocked(true)
       setStatus('Demo doctor passkey registered on this device.')
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Doctor enrollment failed.')
@@ -130,9 +136,29 @@ function App() {
     }
   }
 
+  async function signIn() {
+    if (!doctor) return
+    setBusy(true)
+    try {
+      await unlockDoctor(doctor)
+      setDoctorUnlocked(true)
+      setStatus('')
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not unlock Doctor Workspace.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function logout() {
+    setDoctorUnlocked(false)
+    resetDoctorForm()
+    openScreen('home')
+  }
+
   async function create(event: React.FormEvent) {
     event.preventDefault()
-    if (!doctor || !patient.trim() || !summary.trim()) return
+    if (!doctor || !doctorUnlocked || !patient.trim() || !summary.trim()) return
     const form = new FormData(event.currentTarget as HTMLFormElement)
     setBusy(true)
     setOutput(undefined)
@@ -150,12 +176,12 @@ function App() {
       }
       const record = await approveVisit(visit, doctor)
       const reportData = reports.map(report => report.data)
-      const { payload, code, bundle } = await createReferral(record, reportData)
+      const { payload, code } = await createReferral(record)
       const referralCode = makeReferralCode(payload, code)
       const image = await QRCode.toDataURL(referralCode, { scale: 8, margin: 4, errorCorrectionLevel: 'M' })
       await runStore('visits', 'readwrite', store => store.add({ ...record, reportData, syncState: 'pending' }))
       await refresh()
-      setOutput({ code, image, visitId: visit.id, referralCode, bundle })
+      setOutput({ image, visitId: visit.id, referralCode })
       setStatus('Visit signed, saved, and queued for sync.')
       void syncVisits()
     } catch (error) {
@@ -167,6 +193,7 @@ function App() {
 
   async function scan() {
     if (!video.current) return
+    setViewed(undefined)
     setIncoming('')
     setCode('')
     setScanning(true)
@@ -204,21 +231,6 @@ function App() {
     }
   }
 
-  async function selectBundle(file?: File) {
-    if (!file) return
-    setIncoming('')
-    setCode('')
-    try {
-      if (file.size > 16 * 1024 * 1024) throw Error('The report file is too large.')
-      const payload = await file.text()
-      if (!/^swc-files[12]\./.test(payload)) throw Error('Choose a SwasthyaChain report file.')
-      setIncoming(payload)
-      setStatus('Report file selected. Enter its transfer code to open the report.')
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not read the report file.')
-    }
-  }
-
   async function receiveCode(value: string) {
     try {
       const { payload, code: unlockCode } = readReferralCode(value)
@@ -252,6 +264,9 @@ function App() {
   }
 
   async function openEnteredCode(value: string) {
+    setViewed(undefined)
+    setIncoming('')
+    setCode('')
     if (value.trim().startsWith('swc2.')) {
       await receiveCode(value)
       return
@@ -262,7 +277,17 @@ function App() {
       return
     }
     if (!navigator.onLine) {
-      setStatus('Connect to the internet to use the short code, or scan the QR offline.')
+      const cached = lastReferral.current
+      if (cached?.code === lookupCode && cached.expiresAt > Date.now()) {
+        try {
+          await showVerifiedRecord(cached.record)
+        } catch {
+          lastReferral.current = undefined
+          setStatus('Could not verify the cached referral. Scan the QR to try again.')
+        }
+      } else {
+        setStatus('This short code needs a first lookup online. Scan the QR or paste the full offline code.')
+      }
       return
     }
     setBusy(true)
@@ -277,7 +302,10 @@ function App() {
       })
       if (response.status === 404) throw Error('Referral code not found or expired.')
       if (!response.ok) throw Error('Could not look up the referral. Try again or scan the QR.')
-      await showVerifiedRecord(await response.json() as Record)
+      const record = await response.json() as Record
+      await showVerifiedRecord(record)
+      const expiresAt = Date.parse(record.expiresAt ?? '')
+      if (expiresAt > Date.now()) lastReferral.current = { code: lookupCode, record, expiresAt }
     } catch (error) {
       setStatus(error instanceof TypeError ? 'Could not connect. Try again or scan the QR.' :
         error instanceof Error ? error.message : 'Could not open this referral.')
@@ -302,9 +330,10 @@ function App() {
       {screen !== 'home' && <button disabled={busy || scanning} onClick={() => {
         resetViewer()
         resetDoctorForm()
+        setDoctorUnlocked(false)
         openScreen('home')
       }}>Back to home</button>}
-      {screen === 'doctor' && !doctor && <section>
+      {screen === 'doctor' && profileReady && !doctor && <section>
         <h2>Register a demo doctor</h2>
         <form onSubmit={enroll}>
           <label>Doctor name <input name="name" required maxLength={60} /></label>
@@ -313,9 +342,14 @@ function App() {
           <button disabled={busy || scanning}>Register with passkey</button>
         </form>
       </section>}
-      {screen === 'doctor' && doctor && <section>
+      {screen === 'doctor' && doctor && !doctorUnlocked && <section>
+        <h2>Doctor Workspace</h2>
+        <button disabled={busy} onClick={signIn}>Sign in with passkey</button>
+      </section>}
+      {screen === 'doctor' && doctor && doctorUnlocked && <section>
         <h2>Create a demo visit</h2>
         <p>{doctor.name}</p>
+        <button type="button" disabled={busy} onClick={logout}>Log out</button>
         {!output && <form key={formVersion} onSubmit={create}>
           <label>Patient name <input required maxLength={40} value={patient} onChange={e => setPatient(e.target.value)} /></label>
           <label>Referral summary <textarea required maxLength={120} value={summary} onChange={e => setSummary(e.target.value)} /></label>
@@ -344,12 +378,12 @@ function App() {
           ) : (
             <p>The online referral code will appear after sync. You can share the QR now.</p>
           )}
-          <p>Share the QR or referral code privately. Either opens this visit.</p>
+          <p>Share the QR or referral code privately.</p>
           <div className="qr-actions">
             <button type="button" onClick={() => qrDialog.current?.showModal()}>Enlarge QR</button>
           </div>
           <details>
-            <summary>Copy referral code instead</summary>
+            <summary>Full offline referral code</summary>
             <button type="button" onClick={async () => {
               try {
                 await navigator.clipboard.writeText(output.referralCode)
@@ -365,10 +399,7 @@ function App() {
             <form method="dialog"><button>Close QR</button></form>
             <img src={output.image} alt="Enlarged encrypted visit QR" />
           </dialog>
-          <p><button type="button" onClick={resetDoctorForm}>New patient</button></p>
-          {output.bundle && <><p>PDF report file transfer code <code>{output.code}</code></p><p><button type="button" onClick={() =>
-            download(new Blob([output.bundle!], { type: 'application/octet-stream' }), 'visit-reports.swc')
-          }>Download encrypted report file</button></p></>}
+          <p><button type="button" onClick={resetDoctorForm}>Clear recent patient details</button></p>
         </div>}
       </section>}
       {screen === 'viewer' && <section>
@@ -389,21 +420,14 @@ function App() {
           <button disabled={scanning || busy}>Open referral</button>
         </form>
         </details>
-        <label>Or open an encrypted report file
-          <input type="file" accept=".swc" disabled={scanning || busy} onChange={event => {
-            const file = event.target.files?.[0]
-            event.target.value = ''
-            void selectBundle(file)
-          }} />
-        </label>
         <video ref={video} hidden={!scanning} muted playsInline />
         {incoming && <form onSubmit={event => { event.preventDefault(); void receive(incoming, code) }}>
           <label>Transfer code <input required autoComplete="off" autoCapitalize="none" spellCheck={false} value={code} onChange={e => setCode(e.target.value)} /></label>
-          <button disabled={busy}>Open record</button>
+          <button disabled={busy || scanning}>Open record</button>
         </form>}
       </section>}
       {status && <p role="status">{status}</p>}
-      {(screen === 'doctor' && doctor || screen === 'viewer' && viewed) && <section>
+      {(screen === 'doctor' && doctor && doctorUnlocked || screen === 'viewer' && viewed) && <section>
         <h2>{screen === 'doctor' ? 'Visits on this device' : 'Medical record'}</h2>
         {screen === 'viewer' && <button disabled={busy || scanning} onClick={resetViewer}>View another record</button>}
         <ul>{(screen === 'viewer' ? (viewed ? [viewed] : []) : records.filter(record => record.syncState))

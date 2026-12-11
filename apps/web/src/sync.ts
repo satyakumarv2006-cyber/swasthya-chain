@@ -1,4 +1,5 @@
 import { runStore } from './store'
+import { normalizeShortCode } from './short-code.mjs'
 
 export type SyncState = 'pending' | 'synced' | 'rejected'
 
@@ -18,7 +19,8 @@ export async function syncPendingVisits() {
     }
     if (!response.ok) return
     const { id, referralCode, expiresAt } = await response.json()
-    if (id !== record.visit.id) return
+    if (id !== record.visit.id || typeof referralCode !== 'string' ||
+        !normalizeShortCode(referralCode) || !Number.isFinite(Date.parse(expiresAt))) return
     await runStore('visits', 'readwrite', store => store.put({ ...record, syncState: 'synced', shortCode: referralCode, expiresAt }))
   }
 }
