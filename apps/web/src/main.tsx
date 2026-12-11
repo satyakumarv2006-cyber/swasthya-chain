@@ -14,6 +14,7 @@ import './styles.css'
 registerSW()
 
 type Visit = { id: string; createdAt: string; patient: string; summary: string; issuer: string; doctor?: string; details?: string[]; reports?: [string, string, string][] }
+type DoctorProfile = Doctor & { verifiedEmail?: string }
 type Record = { visit: Visit; signature: string; reportData?: string[]; syncState?: SyncState; shortCode?: string; expiresAt?: string }
 function download(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob)
@@ -26,7 +27,10 @@ function download(blob: Blob, name: string) {
 
 function App() {
   const [ready, setReady] = useState(false)
-  const [doctor, setDoctor] = useState<Doctor & { verifiedEmail?: string }>()
+  const [doctor, setDoctor] = useState<Doctor>()
+  const [profiles, setProfiles] = useState<DoctorProfile[]>([])
+  const [selectedProfile, setSelectedProfile] = useState('')
+  const [registering, setRegistering] = useState(false)
   const [verifiedEmail, setVerifiedEmail] = useState('')
   const [gmailReady, setGmailReady] = useState(false)
   const gmailButton = useRef<HTMLDivElement>(null)
@@ -58,6 +62,7 @@ function App() {
     if (next !== 'doctor') {
       setVerifiedEmail('')
       setGmailReady(false)
+      setRegistering(false)
     }
     if (next !== 'viewer') lastReferral.current = undefined
     history.replaceState(null, '', next === 'home' ? location.pathname + location.search : '#' + next)
@@ -116,8 +121,13 @@ function App() {
 
   useEffect(() => {
     navigator.serviceWorker?.ready.then(() => setReady(true))
-    runStore('settings', 'readonly', store => store.get('doctor')).then(async value => {
-      setDoctor(value)
+    Promise.all([
+      runStore('settings', 'readonly', store => store.get('doctor')),
+      runStore('settings', 'readonly', store => store.getAll(IDBKeyRange.bound('doctor:', 'doctor;'))),
+    ]).then(async ([legacy, enrolled]) => {
+      const available = legacy ? [legacy, ...enrolled] : enrolled
+      setProfiles(available)
+      setSelectedProfile(available[0]?.id ?? '')
       await refresh()
     }).catch(() => setStatus('Local storage is unavailable. Check browser settings and reload.'))
       .finally(() => setProfileReady(true))
@@ -153,10 +163,19 @@ function App() {
     const phone = String(form.get('phone')).trim()
     const registration = String(form.get('registration')).trim()
     if (!name || !phone || !registration || !verifiedEmail) return
+    if (profiles.some(profile => profile.verifiedEmail?.toLowerCase() === verifiedEmail.toLowerCase())) {
+      setStatus('This Gmail address already has a doctor profile on this device. Use passkey sign-in.')
+      return
+    }
     setBusy(true)
     try {
       const profile = { ...await registerDoctor(name, phone, registration), verifiedEmail }
-      await runStore('settings', 'readwrite', store => store.add(profile, 'doctor'))
+      await runStore('settings', 'readwrite', store => store.add(profile, 'doctor:' + verifiedEmail.toLowerCase()))
+      setProfiles(current => [...current, profile])
+      setSelectedProfile(profile.id)
+      setRegistering(false)
+      setVerifiedEmail('')
+      setGmailReady(false)
       setDoctor(profile)
       setDoctorUnlocked(true)
       setStatus('Demo doctor passkey registered on this device.')
@@ -168,10 +187,12 @@ function App() {
   }
 
   async function signIn() {
-    if (!doctor) return
+    const profile = profiles.find(item => item.id === selectedProfile)
+    if (!profile) return
     setBusy(true)
     try {
-      await unlockDoctor(doctor)
+      await unlockDoctor(profile)
+      setDoctor(profile)
       setDoctorUnlocked(true)
       setStatus('')
     } catch (error) {
@@ -183,8 +204,10 @@ function App() {
 
   function logout() {
     setDoctorUnlocked(false)
+    setDoctor(undefined)
+    setRegistering(false)
     resetDoctorForm()
-    openScreen('home')
+    openScreen('doctor')
   }
 
   async function create(event: React.FormEvent) {
@@ -364,8 +387,14 @@ function App() {
         setDoctorUnlocked(false)
         openScreen('home')
       }}>Back to home</button>}
-      {screen === 'doctor' && profileReady && !doctor && <section>
+      {screen === 'doctor' && profileReady && registering && <section>
         <h2>Register a demo doctor</h2>
+        <button type="button" disabled={busy} onClick={() => {
+          setRegistering(false)
+          setVerifiedEmail('')
+          setGmailReady(false)
+          setStatus('')
+        }}>Back to doctor access</button>
         {verifiedEmail ? <p>Verified Gmail: {verifiedEmail}</p> : <>
           {!gmailReady && <button type="button" disabled={busy} onClick={startGmailVerification}>Verify Gmail</button>}
           <div ref={gmailButton} />
@@ -377,9 +406,22 @@ function App() {
           <button disabled={busy || scanning || !verifiedEmail}>Register with passkey</button>
         </form>
       </section>}
-      {screen === 'doctor' && doctor && !doctorUnlocked && <section>
+      {screen === 'doctor' && profileReady && !doctorUnlocked && !registering && <section>
         <h2>Doctor Workspace</h2>
-        <button disabled={busy} onClick={signIn}>Sign in with passkey</button>
+        {profiles.length > 0 && <>
+          {profiles.length > 1 && <label>Doctor profile
+            <select value={selectedProfile} disabled={busy} onChange={event => setSelectedProfile(event.target.value)}>
+              {profiles.map(profile => <option key={profile.id} value={profile.id}>
+                {profile.name} · {profile.registration}
+              </option>)}
+            </select>
+          </label>}
+          <button disabled={busy} onClick={signIn}>Sign in with passkey</button>
+        </>}
+        <button type="button" disabled={busy} onClick={() => {
+          setStatus('')
+          setRegistering(true)
+        }}>New registration</button>
       </section>}
       {screen === 'doctor' && doctor && doctorUnlocked && <section>
         <h2>Create a demo visit</h2>
@@ -465,7 +507,7 @@ function App() {
       {(screen === 'doctor' && doctor && doctorUnlocked || screen === 'viewer' && viewed) && <section>
         <h2>{screen === 'doctor' ? 'Visits on this device' : 'Medical record'}</h2>
         {screen === 'viewer' && <button disabled={busy || scanning} onClick={resetViewer}>View another record</button>}
-        <ul>{(screen === 'viewer' ? (viewed ? [viewed] : []) : records.filter(record => record.syncState))
+        <ul>{(screen === 'viewer' ? (viewed ? [viewed] : []) : records.filter(record => record.syncState && record.visit.issuer === doctor?.issuer))
           .map(({ visit, reportData, syncState, shortCode, expiresAt }) => <li key={visit.id}>
           <strong>{visit.patient}</strong>
           <div>{visit.summary}</div>
